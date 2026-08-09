@@ -1,0 +1,87 @@
+# ---- Module 4 guided demo / take-home: two VMs, one Vagrantfile -------------
+# Splits the stack across machines so the network boundary is real, not just a
+# Docker network:
+#
+#   dbvm  192.168.56.31   Postgres in a container
+#   appvm 192.168.56.32   Flask+Gunicorn and nginx, talking to dbvm over the LAN
+#
+#   vagrant up                  bring up both
+#   vagrant up dbvm             bring up one
+#   vagrant ssh appvm           target a specific machine
+#   vagrant status              see them all
+#   vagrant destroy -f          tear both down
+
+BOX      = "ubuntu/jammy64"
+DB_IP    = "192.168.56.31"
+APP_IP   = "192.168.56.32"
+DB_NAME  = "appdb"
+DB_USER  = "appuser"
+DB_PASS  = "change-me-in-real-life"
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.box_check_update = false
+
+  # Common provisioning for BOTH machines: install Docker.
+  config.vm.provision "shell", path: "../provision.sh"
+
+  # /etc/hosts entries so the machines can call each other by name.
+  config.vm.provision "shell", inline: <<~SHELL
+    grep -q dbvm  /etc/hosts || echo "#{DB_IP}  dbvm"  >> /etc/hosts
+    grep -q appvm /etc/hosts || echo "#{APP_IP} appvm" >> /etc/hosts
+  SHELL
+
+  # ---------------- machine 1: database ----------------
+  config.vm.define "dbvm" do |db|
+    db.vm.hostname = "dbvm"
+    db.vm.network "private_network", ip: DB_IP
+
+    db.vm.provider "virtualbox" do |vb|
+      vb.name = "day6-dbvm"; vb.memory = 1024; vb.cpus = 1
+    end
+
+    # -p publishes 5432 on the VM's interfaces so appvm can reach it.
+    db.vm.provision "shell", inline: <<~SHELL
+      docker volume create pgdata
+      docker rm -f postgres 2>/dev/null || true
+      docker run -d --name postgres --restart unless-stopped \
+        -e POSTGRES_DB=#{DB_NAME} \
+        -e POSTGRES_USER=#{DB_USER} \
+        -e POSTGRES_PASSWORD=#{DB_PASS} \
+        -v pgdata:/var/lib/postgresql/data \
+        -p 5432:5432 \
+        postgres:16-alpine
+    SHELL
+  end
+
+  # ---------------- machine 2: app + web ----------------
+  config.vm.define "appvm" do |app|
+    app.vm.hostname = "appvm"
+    app.vm.network "private_network", ip: APP_IP
+    app.vm.network "forwarded_port", guest: 8080, host: 8081, auto_correct: true
+    app.vm.synced_folder "../..", "/srv/stack"
+
+    app.vm.provider "virtualbox" do |vb|
+      vb.name = "day6-appvm"; vb.memory = 2048; vb.cpus = 2
+    end
+
+    app.vm.provision "shell", inline: <<~SHELL
+      cd /srv/stack/app && docker build -t threetier-app:1.0 .
+      cd /srv/stack/web && docker build -t threetier-web:1.0 .
+
+      docker network create appnet 2>/dev/null || true
+
+      docker rm -f app web 2>/dev/null || true
+
+      # DB_HOST is now a real host on the LAN, not a Docker DNS name.
+      docker run -d --name app --network appnet --restart unless-stopped \
+        -e DB_HOST=#{DB_IP} -e DB_PORT=5432 \
+        -e DB_NAME=#{DB_NAME} -e DB_USER=#{DB_USER} -e DB_PASSWORD=#{DB_PASS} \
+        -e APP_ENV=multi-vm \
+        threetier-app:1.0
+
+      docker run -d --name web --network appnet --restart unless-stopped \
+        -p 8080:80 threetier-web:1.0
+    SHELL
+  end
+end

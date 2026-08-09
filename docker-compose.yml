@@ -1,0 +1,88 @@
+# ---- Module 3 solution: the whole 3-tier stack, one command -----------------
+# docker compose up -d --build
+#
+# Everything the four `docker run` commands from Module 2 did by hand is now
+# declared here: images, networks, volumes, config, and start-up ordering.
+
+name: threetier          # project name = prefix for every container/volume/network
+
+services:
+
+  # ---------------- data tier ----------------
+  db:
+    image: postgres:16-alpine
+    container_name: threetier-db
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      # NAMED VOLUME. Postgres writes to /var/lib/postgresql/data; that path is
+      # backed by a Docker-managed volume so the data outlives the container.
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready ships inside the postgres image. This is what turns
+      # "container started" into "database actually accepts connections".
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - backend            # NOT on frontend: nginx can never reach the DB
+    restart: unless-stopped
+
+  # ---------------- app tier ----------------
+  app:
+    build:
+      context: ./app
+    image: ${DOCKERHUB_USER}/threetier-app:1.0   # name for the image we push
+    environment:
+      DB_HOST: db          # <-- Docker DNS resolves this to the db container
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      APP_ENV: ${APP_ENV}
+    depends_on:
+      db:
+        # Waits for the db HEALTHCHECK to pass, not merely for it to start.
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    networks:
+      - backend
+      - frontend           # the only service bridging both networks
+    restart: unless-stopped
+
+  # ---------------- web tier ----------------
+  web:
+    build:
+      context: ./web
+    image: ${DOCKERHUB_USER}/threetier-web:1.0
+    ports:
+      - "8080:80"          # the ONLY port exposed to the host
+    depends_on:
+      app:
+        condition: service_healthy   # nginx resolves "app" at startup, so it
+                                     # must not start before app exists
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  db_data:                 # named, managed by Docker, survives `down`
+                           # (but NOT `down -v`)
+
+networks:
+  frontend:
+  backend:

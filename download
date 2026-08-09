@@ -1,0 +1,8 @@
+# Compose reads this file automatically for ${VARIABLE} substitution.
+# Committing real secrets here is a bad habit -- add .env to .gitignore and ship
+# a .env.example instead.
+DB_NAME=appdb
+DB_USER=appuser
+DB_PASSWORD=change-me-in-real-life
+APP_ENV=training
+DOCKERHUB_USER=your-dockerhub-username
